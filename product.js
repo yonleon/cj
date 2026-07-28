@@ -297,7 +297,190 @@
       breadcrumb: breadcrumbTrail
     };
 
+    data.contentLines = collectContentLines(fallbacks.h1);
+    data.specs = extractSpecs(product, data, data.contentLines);
+    data.autoDescription = generateAutoDescription(data, data.specs);
+
     return data;
+  }
+
+  /* =========================================================
+     SPECIFICATION EXTRACTION (ukuran, kapasitas duduk, dll)
+     Primary source: the post's own H1 + body text (.post-body / .article /
+     .entry-content) — first explicit "Label: value" lines (e.g. "Ukuran:
+     200 x 90 x 75 cm"), then loose prose patterns in that same content
+     (e.g. "cocok untuk 6 orang"). JSON-LD Product.additionalProperty and
+     width/height/depth are used only as a secondary fallback when the post
+     content itself doesn't state a given spec.
+  ========================================================= */
+  var SPEC_LABEL_MAP = {
+    'ukuran': 'Ukuran', 'dimensi': 'Ukuran', 'size': 'Ukuran',
+    'kapasitas': 'Kapasitas Duduk', 'kapasitas duduk': 'Kapasitas Duduk',
+    'jumlah dudukan': 'Kapasitas Duduk', 'seating capacity': 'Kapasitas Duduk',
+    'bahan': 'Bahan', 'material': 'Bahan',
+    'warna': 'Warna', 'color': 'Warna', 'colour': 'Warna',
+    'finishing': 'Finishing', 'finish': 'Finishing',
+    'berat': 'Berat', 'weight': 'Berat',
+    'sku': 'SKU', 'mpn': 'MPN'
+  };
+
+  // Matches lines like "Ukuran: 200 x 90 x 75 cm" or "Kapasitas - 6 Orang"
+  // written directly in the post body (paragraphs, list items, <br> lines).
+  var SPEC_LINE_RE = /^(ukuran|dimensi|size|kapasitas(?:\s*duduk)?|jumlah\s*dudukan|bahan|material|warna|colou?r|finishing|finish|berat|weight|sku|mpn)\s*[:\-–]\s*(.+)$/i;
+
+  function normalizeSpecLabel(label) {
+    var key = String(label || '').trim().toLowerCase();
+    return SPEC_LABEL_MAP[key] || (label ? String(label).trim() : '');
+  }
+
+  function quantitativeValueToText(v) {
+    if (v == null) return '';
+    if (typeof v !== 'object') return String(v).trim();
+    var amount = firstNonEmpty(v.value, v.name);
+    var unit = v.unitText || '';
+    return String(amount).trim() + (unit ? ' ' + unit : '');
+  }
+
+  // Reads the H1 plus the visible text of the article containers, split
+  // into individual lines (paragraphs / list items act as natural line
+  // breaks via innerText). This is what the "Label: value" scanner runs on.
+  function collectContentLines(h1Text) {
+    var lines = [];
+    if (h1Text) lines.push(h1Text);
+
+    CONFIG.articleSelectors.forEach(function (sel) {
+      document.querySelectorAll(sel).forEach(function (container) {
+        var text = container.innerText || container.textContent || '';
+        text.split(/\r?\n/).forEach(function (line) {
+          line = line.trim();
+          if (line) lines.push(line);
+        });
+      });
+    });
+
+    return lines;
+  }
+
+  // Highest-priority source: explicit "Label: value" lines in the post itself.
+  function specsFromContentLines(lines) {
+    var out = [];
+    lines.forEach(function (line) {
+      var m = SPEC_LINE_RE.exec(line);
+      if (!m) return;
+      var label = normalizeSpecLabel(m[1]);
+      var value = m[2].trim().replace(/[.;]+$/, '');
+      if (label && value) out.push({ label: label, value: value });
+    });
+    return out;
+  }
+
+  // Second-priority source: loose prose in the same H1/body content, for
+  // posts that describe specs in a sentence rather than a labeled line —
+  // e.g. "meja ini cocok untuk 4-6 orang" or "berukuran 200 x 90 x 75 cm".
+  function specsFromProse(text) {
+    var out = [];
+    if (!text) return out;
+
+    var capacityMatch = /(\d+)\s*(?:-\s*(\d+)\s*)?(orang|kursi|dudukan|seat(?:er|ing)?)/i.exec(text);
+    if (capacityMatch) {
+      var range = capacityMatch[2] ? (capacityMatch[1] + '-' + capacityMatch[2]) : capacityMatch[1];
+      out.push({ label: 'Kapasitas Duduk', value: range + ' Orang' });
+    }
+
+    var dimsMatch = /(\d+(?:[.,]\d+)?)\s*(?:cm)?\s*x\s*(\d+(?:[.,]\d+)?)\s*(?:cm)?\s*(?:x\s*(\d+(?:[.,]\d+)?))?\s*cm/i.exec(text);
+    if (dimsMatch) {
+      var dims = [dimsMatch[1], dimsMatch[2], dimsMatch[3]].filter(Boolean).join(' x ');
+      out.push({ label: 'Ukuran', value: dims + ' cm' });
+    }
+
+    return out;
+  }
+
+  // Fallback source: schema.org PropertyValue entries on the Product node,
+  // used only for specs the post content didn't already state.
+  function specsFromAdditionalProperty(product) {
+    return toArray(product && product.additionalProperty)
+      .filter(function (p) { return p && p.name; })
+      .map(function (p) {
+        return { label: normalizeSpecLabel(p.name), value: quantitativeValueToText(p.value) };
+      })
+      .filter(function (s) { return s.label && s.value; });
+  }
+
+  // Last-resort fallback: schema.org width/height/depth (QuantitativeValue).
+  function specsFromDimensions(product) {
+    var out = [];
+    ['width', 'height', 'depth'].forEach(function (dim) {
+      var v = product && product[dim];
+      if (!v) return;
+      var text = quantitativeValueToText(v);
+      if (text) out.push({ label: dim.charAt(0).toUpperCase() + dim.slice(1), value: text });
+    });
+    return out;
+  }
+
+  function dedupeSpecsByLabel(specs) {
+    var seen = Object.create(null);
+    var out = [];
+    specs.forEach(function (s) {
+      var key = s.label.toLowerCase();
+      if (seen[key]) return;
+      seen[key] = true;
+      out.push(s);
+    });
+    return out;
+  }
+
+  function extractSpecs(product, productData, contentLines) {
+    var joinedContent = contentLines.join(' ');
+
+    var specs = []
+      .concat(specsFromContentLines(contentLines))   // 1. explicit "Label: value" lines in H1/post body
+      .concat(specsFromProse(joinedContent))          // 2. loose prose in that same content
+      .concat(specsFromAdditionalProperty(product))   // 3. JSON-LD PropertyValue, if present
+      .concat(specsFromDimensions(product));          // 4. JSON-LD width/height/depth, last resort
+
+    // Fold in fields already resolved on productData (material/color/size/
+    // sku/mpn) so the table stays complete even without an explicit line.
+    var directFields = [
+      ['Ukuran', productData.size],
+      ['Bahan', productData.material],
+      ['Warna', productData.color],
+      ['SKU', productData.sku],
+      ['MPN', productData.mpn]
+    ];
+    directFields.forEach(function (pair) {
+      if (pair[1]) specs.push({ label: pair[0], value: pair[1] });
+    });
+
+    return dedupeSpecsByLabel(specs);
+  }
+
+  function findSpecValue(specs, label) {
+    var hit = specs.filter(function (s) { return s.label.toLowerCase() === label.toLowerCase(); })[0];
+    return hit ? hit.value : '';
+  }
+
+  // Short, template-based auto description woven from the resolved specs —
+  // this is deliberately separate from any schema/OG description, and is
+  // always generated so there is a compact, consistent summary sentence.
+  function generateAutoDescription(productData, specs) {
+    var ukuran = findSpecValue(specs, 'Ukuran');
+    var kapasitas = findSpecValue(specs, 'Kapasitas Duduk');
+
+    var lead = [];
+    lead.push(productData.name || 'Produk ini');
+    if (productData.material) lead.push('terbuat dari ' + productData.material.toLowerCase());
+    if (ukuran) lead.push('berukuran ' + ukuran);
+    var sentence1 = lead.join(' ') + '.';
+
+    var tail = [];
+    if (kapasitas) tail.push('cocok untuk ' + kapasitas.toLowerCase());
+    if (productData.styleLabels.length) tail.push('bergaya ' + productData.styleLabels.join(', ').toLowerCase());
+    if (productData.category) tail.push('kategori ' + productData.category.toLowerCase());
+    var sentence2 = tail.length ? tail.join(', ') + '.' : '';
+
+    return (sentence1 + ' ' + sentence2).trim();
   }
 
   /* =========================================================
@@ -460,6 +643,14 @@
       '.abd-name{font-family:var(--abd-font-display);font-weight:600;font-size:1.6rem;' +
       'line-height:1.25;margin:0 0 .5rem;color:var(--abd-wood-dark);}' +
       '.abd-desc{font-size:.95rem;color:var(--abd-ink-soft);margin:0 0 1rem;max-width:60ch;}' +
+      '.abd-desc--auto{font-style:italic;color:var(--abd-ink);}' +
+      '.abd-spec-table{width:100%;border-collapse:collapse;margin:0 0 1rem;font-size:.88rem;}' +
+      '.abd-spec-table caption{text-align:left;margin-bottom:.5rem;}' +
+      '.abd-spec-table tr{border-bottom:1px solid var(--abd-line);}' +
+      '.abd-spec-table tr:last-child{border-bottom:0;}' +
+      '.abd-spec-table th,.abd-spec-table td{padding:.5rem .2rem;text-align:left;font-weight:400;}' +
+      '.abd-spec-table th{width:40%;color:var(--abd-ink-soft);font-weight:500;}' +
+      '.abd-spec-table td{color:var(--abd-ink);}' +
       '.abd-meta{display:flex;flex-wrap:wrap;gap:.5rem;margin-bottom:1rem;}' +
       '.abd-chip{font-size:.74rem;padding:.28em .7em;border:1px solid var(--abd-line);' +
       'color:var(--abd-ink-soft);border-radius:999px;background:var(--abd-bg);}' +
@@ -534,6 +725,18 @@
     return '<div class="abd-layout abd-layout--' + layout + '">' + figures + '</div>';
   }
 
+  function renderSpecTable(specs) {
+    if (!specs.length) return '';
+    var rows = specs.map(function (s) {
+      return '<tr><th scope="row">' + escapeHTML(s.label) + '</th><td>' + escapeHTML(s.value) + '</td></tr>';
+    }).join('');
+    return '' +
+      '<table class="abd-spec-table">' +
+      '<caption class="abd-eyebrow">Spesifikasi</caption>' +
+      '<tbody>' + rows + '</tbody>' +
+      '</table>';
+  }
+
   function renderProductPanel(data) {
     var chips = [];
     if (data.material) chips.push(data.material);
@@ -552,7 +755,11 @@
       '<div class="abd-panel">' +
       (data.category ? '<p class="abd-eyebrow">' + escapeHTML(data.category) + '</p>' : '') +
       '<h2 class="abd-name">' + escapeHTML(data.name || 'Product') + '</h2>' +
-      (data.description ? '<p class="abd-desc">' + escapeHTML(data.description) + '</p>' : '') +
+      (data.autoDescription ? '<p class="abd-desc abd-desc--auto">' + escapeHTML(data.autoDescription) + '</p>' : '') +
+      (data.description && data.description !== data.autoDescription
+        ? '<p class="abd-desc">' + escapeHTML(data.description) + '</p>'
+        : '') +
+      renderSpecTable(data.specs) +
       (chips.length
         ? '<div class="abd-meta">' + chips.map(function (c) {
             return '<span class="abd-chip">' + escapeHTML(c) + '</span>';
