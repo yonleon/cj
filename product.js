@@ -1,11 +1,4 @@
-/*!
- * Advanced Blogger Detection — Spec Table Only
- * Extracts product specs (ukuran, kapasitas duduk, bahan, dll) primarily
- * from the post's own H1 + body content, with JSON-LD as a fallback, and
- * renders a single specification table. No images, no gallery, no
- * auto-generated description — table only.
- * Single-file, dependency-free, one-time initialization.
- */
+
 (function () {
   'use strict';
 
