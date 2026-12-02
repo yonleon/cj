@@ -22,7 +22,8 @@
     // 2. Link otomatis nama produk
     var productSelectors = [
       ".product-title",
-      ".product-name"
+      ".product-name",
+      ".entry-title"
     ];
 
     document.querySelectorAll(productSelectors.join(",")).forEach(function (product) {
